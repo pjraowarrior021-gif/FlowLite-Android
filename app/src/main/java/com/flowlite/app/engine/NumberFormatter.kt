@@ -61,6 +61,18 @@ object NumberFormatter {
         RegexOption.IGNORE_CASE
     )
 
+    // Short spoken digit strings such as ports or PIN-like codes (4 to 6 digits, e.g. "eight zero eight zero" -> 8080)
+    private val DIGIT_STRING_REGEX = Regex(
+        "\\b($DIGIT_WORD_PATTERN(?:[\\s-]+$DIGIT_WORD_PATTERN){3,5})\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    // Spoken compound 3-digit numbers such as ports/codes (e.g. "four forty three" -> 443, "eight oh eight" -> 808)
+    private val COMPOUND_THREE_DIGIT_REGEX = Regex(
+        "\\b(one|two|three|four|five|six|seven|eight|nine)\\s+(ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\\s-]+(one|two|three|four|five|six|seven|eight|nine))?\\b(?!\\s*(?:am|pm|a\\.m\\.|p\\.m\\.|o'?clock|percent|dollars|rupees)\\b)",
+        RegexOption.IGNORE_CASE
+    )
+
     fun format(input: String): String {
         var text = input
 
@@ -87,7 +99,7 @@ object NumberFormatter {
             (century + teenVal).toString()
         }
 
-        // 3) Times
+        // 3) Times (run BEFORE digit strings/compound numbers so "three thirty pm" becomes "3:30 pm")
         text = TIME_HALF_REGEX.replace(text) { m ->
             val hr = HOUR_MAP[m.groupValues[1].lowercase()] ?: return@replace m.value
             val minBase = (TEENS[m.groupValues[2].lowercase()] ?: TENS[m.groupValues[2].lowercase()])
@@ -102,7 +114,24 @@ object NumberFormatter {
             "$hr:00"
         }
 
-        // 4) Decimals
+        // 4) Short digit strings (e.g. "eight zero eight zero" -> 8080)
+        text = DIGIT_STRING_REGEX.replace(text) { m ->
+            val words = m.groupValues[1].lowercase().split(Regex("[\\s-]+"))
+            words.joinToString("") { ONES[it]?.toString() ?: it }
+        }
+
+        // 5) Compound 3-digit numbers (e.g. "four forty three" -> 443)
+        text = COMPOUND_THREE_DIGIT_REGEX.replace(text) { m ->
+            val hundreds = ONES[m.groupValues[1].lowercase()] ?: return@replace m.value
+            val midWord = m.groupValues[2].lowercase()
+            val tailBase = TEENS[midWord] ?: TENS[midWord] ?: return@replace m.value
+            val tailOne = if (m.groupValues[3].isNotEmpty() && midWord in TENS) {
+                ONES[m.groupValues[3].lowercase()] ?: 0
+            } else 0
+            (hundreds * 100 + tailBase + tailOne).toString()
+        }
+
+        // 6) Decimals
         text = DECIMAL_REGEX.replace(text) { m ->
             val intPart = parseSmallNumber(m.groupValues[1]) ?: return@replace m.value
             val fracDigits = m.groupValues[2].lowercase().split(Regex("\\s+"))

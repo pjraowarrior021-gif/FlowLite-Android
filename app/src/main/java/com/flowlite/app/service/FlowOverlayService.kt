@@ -452,7 +452,9 @@ class FlowOverlayService : Service(), SpeechEngineListener {
 
         val pkg = targetSnapshot?.packageName?.ifBlank { activeAppPackage }
             ?: activeAppPackage.ifBlank { FlowAccessibilityService.lastFocusedPackage }
+        val a11y = FlowAccessibilityService.instance
         val style = StyleProfiles.resolveStyle(pkg, store.getAppStyleOverrides(), settings.defaultStyle)
+        val cleanupStartMs = android.os.SystemClock.elapsedRealtime()
         val res = processor.process(
             rawText = rawText,
             settings = settings,
@@ -460,23 +462,23 @@ class FlowOverlayService : Service(), SpeechEngineListener {
             snippets = store.getSnippets(),
             styleOverride = style
         )
+        val cleanupMs = (android.os.SystemClock.elapsedRealtime() - cleanupStartMs).coerceAtLeast(0L)
         if (res.cleanedText.isBlank()) return
 
-        val a11y = FlowAccessibilityService.instance
         val outcome = a11y?.insertText(res.cleanedText, expectedTarget = targetSnapshot)
             ?: FlowAccessibilityService.InsertOutcome.FAILED
 
         when (outcome) {
             FlowAccessibilityService.InsertOutcome.INSERTED_IME,
             FlowAccessibilityService.InsertOutcome.INSERTED_SET_TEXT -> {
-                Toast.makeText(this, "Inserted in ${stopToInsertMs}ms", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Inserted in ${com.flowlite.app.data.LatencyLogEntry.formatLatency(stopToInsertMs)}", Toast.LENGTH_SHORT).show()
             }
             FlowAccessibilityService.InsertOutcome.INSERTED_PASTE -> {
-                Toast.makeText(this, "Inserted via paste (${stopToInsertMs}ms) — text may remain on clipboard", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Inserted via paste (${com.flowlite.app.data.LatencyLogEntry.formatLatency(stopToInsertMs)}) — text may remain on clipboard", Toast.LENGTH_SHORT).show()
             }
             FlowAccessibilityService.InsertOutcome.BLOCKED_TARGET_CHANGED -> {
                 copyFallbackSensitive(a11y, res.cleanedText)
-                Toast.makeText(this, "Field or chat changed — copied to clipboard (${stopToInsertMs}ms)", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Field or chat changed — copied to clipboard (${com.flowlite.app.data.LatencyLogEntry.formatLatency(stopToInsertMs)})", Toast.LENGTH_LONG).show()
             }
             FlowAccessibilityService.InsertOutcome.BLOCKED_SENSITIVE -> {
                 copyFallbackSensitive(a11y, res.cleanedText)
@@ -484,22 +486,41 @@ class FlowOverlayService : Service(), SpeechEngineListener {
             }
             FlowAccessibilityService.InsertOutcome.FAILED -> {
                 copyFallbackSensitive(a11y, res.cleanedText)
-                Toast.makeText(this, "Copied to clipboard (${stopToInsertMs}ms) — tap Paste", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Copied to clipboard (${com.flowlite.app.data.LatencyLogEntry.formatLatency(stopToInsertMs)}) — tap Paste", Toast.LENGTH_LONG).show()
             }
         }
 
         // Privacy-preserving local latency log (strictly NO transcript text)
         val whisperEngine = engineRouter.whisperEngine
+        val isWhisper = engineId == EngineId.WHISPER_OFFLINE
+        val prepMs = if (isWhisper) whisperEngine.lastPrepMs else 0L
+        val decodeMs = if (isWhisper && whisperEngine.lastDecodeMs > 0L) whisperEngine.lastDecodeMs else stopToInsertMs
+        val isWarm = if (isWhisper) whisperEngine.lastRunWasWarm else true
+        val warmTotalMs = decodeMs + cleanupMs
+
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            android.util.Log.d(
+                "FlowLiteLatency",
+                "engine=${engineId.shortLabel} warm=$isWarm prepMs=$prepMs decodeMs=$decodeMs cleanupMs=$cleanupMs warmTotalMs=$warmTotalMs stopToInsertMs=$stopToInsertMs"
+            )
+        }
+
         store.recordLatencyLog(
             com.flowlite.app.data.LatencyLogEntry(
                 timestampMs = System.currentTimeMillis(),
                 engine = engineId.name,
-                modelId = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastModelId else engineId.shortLabel,
-                threads = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastThreadsUsed else 0,
+                modelId = if (isWhisper) whisperEngine.lastModelId else engineId.shortLabel,
+                threads = if (isWhisper) whisperEngine.lastThreadsUsed else 0,
                 audioDurationMs = durationMs,
-                partialWaitMs = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastPartialWaitMs else 0L,
+                partialWaitMs = if (isWhisper) whisperEngine.lastPartialWaitMs else 0L,
                 stopToInsertMs = stopToInsertMs,
-                insertMethod = outcome.name
+                insertMethod = outcome.name,
+                prepMs = prepMs,
+                decodeMs = decodeMs,
+                cleanupMs = cleanupMs,
+                warmTotalMs = warmTotalMs,
+                isWarm = isWarm
             )
         )
 

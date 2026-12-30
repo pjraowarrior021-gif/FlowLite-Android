@@ -72,6 +72,9 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
     private lateinit var contentContainer: LinearLayout
     private lateinit var tabBar: LinearLayout
     private var activeTab = 0
+    private var showingHistory = false
+    private var onboardingExpanded = false
+    private var cleanupStudioExpanded = false
 
     // Live references for Flow tab
     private var rawInputRef: EditText? = null
@@ -225,13 +228,14 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
 
     private fun renderTabs() {
         tabBar.removeAllViews()
-        val tabs = listOf("Flow", "Models", "History", "Dict", "Styles", "Set")
+        val tabs = listOf("Flow", "Models", "Styles", "Dictionary", "Settings")
         tabs.forEachIndexed { idx, label ->
-            val active = idx == activeTab
+            val active = !showingHistory && idx == activeTab
             tabBar.addView(TextView(this).apply {
                 text = label
                 textSize = 11f
                 gravity = Gravity.CENTER
+                maxLines = 1
                 setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
                 setTextColor(if (active) Color.WHITE else colMuted)
                 background = if (active) {
@@ -244,6 +248,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
                 minHeight = dp(44)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
+                    showingHistory = false
                     activeTab = idx
                     renderCurrentTab()
                 }
@@ -255,13 +260,16 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         stopOrbPulse()
         renderTabs()
         contentContainer.removeAllViews()
+        if (showingHistory) {
+            renderHistoryTab()
+            return
+        }
         when (activeTab) {
             0 -> renderFlowTab()
             1 -> renderModelsTab()
-            2 -> renderHistoryTab()
+            2 -> renderStylesTab()
             3 -> renderDictionaryTab()
-            4 -> renderStylesTab()
-            5 -> renderSettingsTab()
+            4 -> renderSettingsTab()
         }
     }
 
@@ -292,13 +300,26 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
             layoutParams = lpBottom(dp(12))
         }
 
-        val statusTv = tv("ACTIVE: ${resolvedEngine.id.shortLabel.uppercase(Locale.ROOT)}", 10f, colPrimaryLight, bold = true).apply {
+        val statusWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val statusTv = tv("● ACTIVE: ${resolvedEngine.id.shortLabel.uppercase(Locale.ROOT)}", 10f, colAccent, bold = true).apply {
             letterSpacing = 0.08f
-            background = roundBg(colPrimarySoft, dp(999), Color.parseColor("#3730A3"))
+            background = roundBg(colAccentBg, dp(999), colAccentBorder)
             setPadding(dp(12), dp(5), dp(12), dp(5))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         orbStatusRef = statusTv
-        heroCard.addView(statusTv)
+        statusWrap.addView(statusTv)
+        heroCard.addView(statusWrap)
 
         val orbFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(106), dp(106)).apply {
@@ -392,8 +413,12 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         heroCard.addView(quickRow)
         contentContainer.addView(heroCard)
 
-        // Savings & Latency Dashboard
+        // Savings & Warm Rolling-Median Latency Dashboard
         val stats = store.getStats()
+        val warmMedianMs = com.flowlite.app.data.LatencyLogEntry.rollingMedianWarmMs(store.getLatencyLog())
+        val latencyLabel = com.flowlite.app.data.LatencyLogEntry.formatLatency(
+            if (warmMedianMs > 0L) warmMedianMs else stats.lastLatencyMs
+        )
         val statsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = lpBottom(dp(12))
@@ -404,118 +429,188 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         statsRow.addView(spacerW(dp(6)))
         statsRow.addView(statTile("SAVED", "${String.format(Locale.US, "%.1f", stats.estimatedMinutesSaved.coerceAtLeast(0.0))}m"))
         statsRow.addView(spacerW(dp(6)))
-        statsRow.addView(statTile("LATENCY", if (stats.lastLatencyMs > 0) "${stats.lastLatencyMs}ms" else "—"))
+        statsRow.addView(statTile("LATENCY", latencyLabel))
         contentContainer.addView(statsRow)
 
-        // Onboarding & HyperOS Checklist (no SYSTEM_ALERT_WINDOW needed in v3.1!)
-        val permCard = card()
-        permCard.addView(tv("Onboarding & HyperOS Checklist", 15f, colText, bold = true))
-        permCard.addView(permRow("Microphone Access", micOk) {
-            micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        // Recent Dictations card (routes to History via "See all")
+        val recentItems = store.getHistory().take(2)
+        val recentCard = card()
+        val recentHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        recentHeader.addView(tv("Recent", 15f, colText, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        permCard.addView(permRow("Notifications (Mic Indicator)", notifOk) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        recentHeader.addView(tv("See all →", 12f, colPrimaryLight, bold = true).apply {
+            setPadding(dp(8), dp(2), dp(2), dp(2))
+            setOnClickListener {
+                showingHistory = true
+                renderCurrentTab()
             }
         })
-        permCard.addView(permRow("Accessibility (Bubble + Cursor Insert)", a11yOk) {
-            OnboardingHelper.openAccessibilitySettings(this)
-        })
-        permCard.addView(permRow("Battery Saver → Unrestricted", batteryOk) {
-            OnboardingHelper.openBatteryOptimizationSettings(this)
-        })
-        permCard.addView(permRow("HyperOS Autostart Guidance", false, actionLabel = "Open") {
-            OnboardingHelper.openHyperOsAutostart(this)
-        })
-        permCard.addView(permRow("Secondary Voice Keyboard (Optional)", imeOk, actionLabel = if (imeOk) "Switch" else "Enable") {
-            if (imeOk) OnboardingHelper.showKeyboardPicker(this)
-            else OnboardingHelper.openKeyboardSettings(this)
-        })
-        contentContainer.addView(permCard)
-
-        // Live Cleanup Studio & Command Mode
-        val pad = card()
-        pad.addView(tv("Cleanup Studio & Command Mode", 15f, colText, bold = true))
-        val rawEt = EditText(this).apply {
-            hint = "Speak or type messy text…"
-            setHintTextColor(colMuted)
-            setTextColor(colText)
-            textSize = 13f
-            background = roundBg(colElevated, dp(12), colBorder)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            minLines = 2
-            gravity = Gravity.TOP
-            setText("um meet at three thirty pm no actually 4 pm comma twenty twenty six")
+        recentCard.addView(recentHeader)
+        if (recentItems.isEmpty()) {
+            recentCard.addView(tv("No dictations saved yet.", 12f, colMuted).apply { setPadding(0, dp(6), 0, 0) })
+        } else {
+            recentItems.forEach { item ->
+                recentCard.addView(tv(item.cleanedText, 13f, colText).apply {
+                    maxLines = 2
+                    setPadding(0, dp(6), 0, dp(2))
+                })
+            }
         }
-        rawInputRef = rawEt
-        pad.addView(rawEt)
+        contentContainer.addView(recentCard)
 
-        val cleanedTv = tv("", 14f, Color.parseColor("#D1FAE5")).apply {
-            background = roundBg(colAccentBg, dp(12), colAccentBorder)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = lpTop(dp(8))
+        // Onboarding & HyperOS Checklist (auto-collapses once all 4 core permissions are Ready)
+        val coreReady = micOk && notifOk && a11yOk && batteryOk
+        val permCard = card()
+        val permHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                onboardingExpanded = !onboardingExpanded
+                renderCurrentTab()
+            }
         }
-        cleanedOutputRef = cleanedTv
-        pad.addView(cleanedTv)
-
-        val metaTv = tv("", 11f, colMuted).apply { setPadding(dp(2), dp(6), 0, dp(8)) }
-        metaRef = metaTv
-        pad.addView(metaTv)
-
-        val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        CommandAction.entries.forEach { cmd ->
-            chipRow.addView(tv(cmd.displayName, 12f, colText).apply {
-                background = roundBg(colElevated, dp(999), colBorder)
-                setPadding(dp(12), dp(7), dp(12), dp(7))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(6) }
-                setOnClickListener {
-                    cleanedTv.text = CommandTransformer.apply(cleanedTv.text.toString(), cmd)
-                    toast("Applied: ${cmd.displayName}")
+        permHeader.addView(tv("Onboarding & HyperOS Checklist", 15f, colText, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        permHeader.addView(tv(
+            if (coreReady && !onboardingExpanded) "● All Ready  ▾" else if (coreReady) "Hide  ▴" else "Setup",
+            11f, if (coreReady) colAccent else colPrimaryLight, bold = true
+        ))
+        permCard.addView(permHeader)
+        if (!coreReady || onboardingExpanded) {
+            permCard.addView(permRow("Microphone Access", micOk) {
+                micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            })
+            permCard.addView(permRow("Notifications (Mic Indicator)", notifOk) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             })
-        }
-        chipScroll.addView(chipRow)
-        pad.addView(chipScroll)
-
-        // Optional Cloud AI free-form rewrite (only shown when enabled & NOT strict offline)
-        if (settings.cloudCleanupEnabled && !settings.strictOffline) {
-            val instrEt = inputEt("Cloud rewrite instruction (e.g. shorten to 1 line)")
-            instrEt.layoutParams = lpTop(dp(10))
-            pad.addView(instrEt)
-            pad.addView(pillAction("Run Cloud Rewrite", colPrimary) {
-                val instr = instrEt.text.toString().trim()
-                if (instr.isEmpty()) return@pillAction
-                engineRouter.cloudEngine.rewriteAsync(
-                    settings = store.getSettings(),
-                    inputText = cleanedTv.text.toString(),
-                    instruction = instr,
-                    onResult = { out -> cleanedTv.text = out; toast("Cloud rewrite applied") },
-                    onError = { err -> toast(err) }
-                )
+            permCard.addView(permRow("Accessibility (Bubble + Cursor Insert)", a11yOk) {
+                OnboardingHelper.openAccessibilitySettings(this)
+            })
+            permCard.addView(permRow("Battery Saver → Unrestricted", batteryOk) {
+                OnboardingHelper.openBatteryOptimizationSettings(this)
+            })
+            permCard.addView(permRow("HyperOS Autostart Guidance", false, actionLabel = "Open") {
+                OnboardingHelper.openHyperOsAutostart(this)
+            })
+            permCard.addView(permRow("Secondary Voice Keyboard (Optional)", imeOk, actionLabel = if (imeOk) "Switch" else "Enable") {
+                if (imeOk) OnboardingHelper.showKeyboardPicker(this)
+                else OnboardingHelper.openKeyboardSettings(this)
             })
         }
+        contentContainer.addView(permCard)
 
-        contentContainer.addView(pad)
-
-        val runPreview = {
-            val res = processor.process(
-                rawText = rawEt.text.toString(),
-                settings = store.getSettings(),
-                dictionary = store.getDictionary(),
-                snippets = store.getSnippets()
-            )
-            cleanedTv.text = res.cleanedText.ifEmpty { "(empty)" }
-            metaTv.text = "${res.fillersRemoved} fillers · ${res.correctionsApplied} backtracks · ${res.stagesApplied.joinToString(" → ")}"
+        // Expandable Cleanup Studio & Command Mode (collapsed by default to keep Flow clean)
+        val pad = card()
+        val padHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setOnClickListener {
+                cleanupStudioExpanded = !cleanupStudioExpanded
+                renderCurrentTab()
+            }
         }
-        rawEt.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) = runPreview()
+        padHeader.addView(tv("Test Cleanup & Command Mode", 15f, colText, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        runPreview()
+        padHeader.addView(tv(if (cleanupStudioExpanded) "Hide  ▴" else "Open  ▾", 11f, colPrimaryLight, bold = true))
+        pad.addView(padHeader)
+
+        if (cleanupStudioExpanded) {
+            val rawEt = EditText(this).apply {
+                hint = "Speak or type messy text…"
+                setHintTextColor(colMuted)
+                setTextColor(colText)
+                textSize = 13f
+                background = roundBg(colElevated, dp(12), colBorder)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                minLines = 2
+                gravity = Gravity.TOP
+                layoutParams = lpTop(dp(8))
+                setText("um meet at three thirty pm no actually 4 pm comma twenty twenty six")
+            }
+            rawInputRef = rawEt
+            pad.addView(rawEt)
+
+            val cleanedTv = tv("", 14f, Color.parseColor("#D1FAE5")).apply {
+                background = roundBg(colAccentBg, dp(12), colAccentBorder)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = lpTop(dp(8))
+            }
+            cleanedOutputRef = cleanedTv
+            pad.addView(cleanedTv)
+
+            val metaTv = tv("", 11f, colMuted).apply { setPadding(dp(2), dp(6), 0, dp(8)) }
+            metaRef = metaTv
+            pad.addView(metaTv)
+
+            val chipScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                clipToPadding = false
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(dp(18))
+                setPadding(dp(2), 0, dp(16), 0)
+            }
+            val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            CommandAction.entries.forEach { cmd ->
+                chipRow.addView(tv(cmd.displayName, 12f, colText).apply {
+                    background = roundBg(colElevated, dp(999), colBorder)
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = dp(6) }
+                    setOnClickListener {
+                        cleanedTv.text = CommandTransformer.apply(cleanedTv.text.toString(), cmd)
+                        toast("Applied: ${cmd.displayName}")
+                    }
+                })
+            }
+            chipScroll.addView(chipRow)
+            pad.addView(chipScroll)
+
+            if (settings.cloudCleanupEnabled && !settings.strictOffline) {
+                val instrEt = inputEt("Cloud rewrite instruction (e.g. shorten to 1 line)")
+                instrEt.layoutParams = lpTop(dp(10))
+                pad.addView(instrEt)
+                pad.addView(pillAction("Run Cloud Rewrite", colPrimary) {
+                    val instr = instrEt.text.toString().trim()
+                    if (instr.isEmpty()) return@pillAction
+                    engineRouter.cloudEngine.rewriteAsync(
+                        settings = store.getSettings(),
+                        inputText = cleanedTv.text.toString(),
+                        instruction = instr,
+                        onResult = { out -> cleanedTv.text = out; toast("Cloud rewrite applied") },
+                        onError = { err -> toast(err) }
+                    )
+                })
+            }
+
+            val runPreview = {
+                val res = processor.process(
+                    rawText = rawEt.text.toString(),
+                    settings = store.getSettings(),
+                    dictionary = store.getDictionary(),
+                    snippets = store.getSnippets()
+                )
+                cleanedTv.text = res.cleanedText.ifEmpty { "(empty)" }
+                val fWord = if (res.fillersRemoved == 1) "filler" else "fillers"
+                val bWord = if (res.correctionsApplied == 1) "backtrack" else "backtracks"
+                metaTv.text = "${res.fillersRemoved} $fWord · ${res.correctionsApplied} $bWord · ${res.stagesApplied.joinToString(" → ")}"
+            }
+            rawEt.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) = runPreview()
+            })
+            runPreview()
+        }
+        contentContainer.addView(pad)
     }
 
     // =========================================================================
@@ -559,16 +654,38 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = lpTop(dp(8))
                 }
-                btnRow.addView(pillAction("Use for EN", if (settings.modelForEnglish == spec.id) colPrimary else colElevated) {
-                    store.saveSettings(store.getSettings().copy(modelForEnglish = spec.id))
-                    renderCurrentTab()
-                }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
+                val enActive = settings.modelForEnglish == spec.id
+                val enBtn = if (enActive) {
+                    tv("✓ Active for EN", 12f, colAccent, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        background = roundBg(colAccentBg, dp(10), colAccentBorder)
+                        minHeight = dp(42)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+                    }
+                } else {
+                    pillAction("Use for EN", colPrimary) {
+                        store.saveSettings(store.getSettings().copy(modelForEnglish = spec.id))
+                        renderCurrentTab()
+                    }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) }
+                }
+                btnRow.addView(enBtn)
                 btnRow.addView(spacerW(dp(6)))
                 if ("kn" in spec.languages) {
-                    btnRow.addView(pillAction("Use for KN", if (settings.modelForKannada == spec.id) colPrimary else colElevated) {
-                        store.saveSettings(store.getSettings().copy(modelForKannada = spec.id))
-                        renderCurrentTab()
-                    }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
+                    val knActive = settings.modelForKannada == spec.id
+                    val knBtn = if (knActive) {
+                        tv("✓ Active for KN", 12f, colAccent, bold = true).apply {
+                            gravity = Gravity.CENTER
+                            background = roundBg(colAccentBg, dp(10), colAccentBorder)
+                            minHeight = dp(42)
+                            layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f)
+                        }
+                    } else {
+                        pillAction("Use for KN", colPrimary) {
+                            store.saveSettings(store.getSettings().copy(modelForKannada = spec.id))
+                            renderCurrentTab()
+                        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) }
+                    }
+                    btnRow.addView(knBtn)
                     btnRow.addView(spacerW(dp(6)))
                 }
                 btnRow.addView(pillAction("Delete", colDanger) {
@@ -578,20 +695,17 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
                 }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
                 c.addView(btnRow)
             } else {
-                c.addView(gradientButton("Download (${spec.totalSizeMb} MB)", intArrayOf(colPrimary, colViolet)) {
-                    if (store.getSettings().strictOffline) {
-                        toast("Blocked by Strict Offline mode")
-                        return@gradientButton
-                    }
+                val startModelDownload = { allowOneTime: Boolean ->
+                    val effectiveSettings = if (allowOneTime) store.getSettings().copy(strictOffline = false) else store.getSettings()
                     downloadProgress[spec.id] = 0
                     downloadStatusText[spec.id] = "Starting…"
                     renderCurrentTab()
-                    modelManager.downloadModel(spec, store.getSettings(), object : ModelManager.DownloadListener {
+                    modelManager.downloadModel(spec, effectiveSettings, object : ModelManager.DownloadListener {
                         override fun onProgress(modelId: String, fileName: String, percent: Int, downloadedBytes: Long, totalBytes: Long) {
                             runOnUiThread {
                                 downloadProgress[modelId] = percent
                                 downloadStatusText[modelId] = "$fileName · $percent% (${downloadedBytes / (1024 * 1024)}/${totalBytes / (1024 * 1024)} MB)"
-                                if (activeTab == 1) renderCurrentTab()
+                                if (activeTab == 1 && !showingHistory) renderCurrentTab()
                             }
                         }
 
@@ -601,7 +715,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
                                 downloadStatusText.remove(modelId)
                                 toast("${spec.displayName} verified & ready!")
                                 engineRouter.warmUp(store.getSettings())
-                                if (activeTab == 1) renderCurrentTab()
+                                if (activeTab == 1 && !showingHistory) renderCurrentTab()
                             }
                         }
 
@@ -610,25 +724,68 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
                                 downloadProgress.remove(modelId)
                                 downloadStatusText.remove(modelId)
                                 toast(message)
-                                if (activeTab == 1) renderCurrentTab()
+                                if (activeTab == 1 && !showingHistory) renderCurrentTab()
                             }
                         }
                     })
-                })
+                }
+                val isStrict = store.getSettings().strictOffline
+                val dlBtn = gradientButton(
+                    text = if (isStrict) "Download (${spec.totalSizeMb} MB) · Offline ON" else "Download (${spec.totalSizeMb} MB)",
+                    colors = if (isStrict) intArrayOf(colElevated, colElevated) else intArrayOf(colPrimary, colViolet)
+                ) {
+                    if (store.getSettings().strictOffline) {
+                        android.app.AlertDialog.Builder(this)
+                            .setTitle("Strict Offline is ON")
+                            .setMessage("Strict Offline is ON — allow this one-time SHA-256 verified model download (${spec.totalSizeMb} MB)?")
+                            .setNegativeButton("Keep Offline", null)
+                            .setPositiveButton("Allow Once") { _, _ -> startModelDownload(true) }
+                            .show()
+                        return@gradientButton
+                    }
+                    startModelDownload(false)
+                }.apply {
+                    if (isStrict) {
+                        alpha = 0.65f
+                        setTextColor(colMuted)
+                    }
+                }
+                c.addView(dlBtn)
+                if (isStrict) {
+                    c.addView(tv("Tap to allow a one-time SHA-256 verified download, or turn off Strict Offline in Settings.", 11f, colMuted).apply {
+                        setPadding(dp(2), dp(6), dp(2), 0)
+                    })
+                }
             }
             contentContainer.addView(c)
         }
     }
 
     // =========================================================================
-    // TAB 2: HISTORY
+    // HISTORY (Routed from Flow -> Recent -> See all)
     // =========================================================================
     private fun renderHistoryTab() {
         val policy = store.getSettings().retentionPolicy
         val items = store.getHistory()
         val topCard = card()
-        topCard.addView(tv("Dictation History", 18f, colText, bold = true))
-        topCard.addView(tv("${policy.displayName} · 100% local (${items.size} items)", 12f, colMuted).apply {
+        val hRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hRow.addView(tv("Dictation History", 18f, colText, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hRow.addView(tv("← Flow", 12f, colPrimaryLight, bold = true).apply {
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+            setOnClickListener {
+                showingHistory = false
+                activeTab = 0
+                renderCurrentTab()
+            }
+        })
+        topCard.addView(hRow)
+        val countLabel = if (items.size == 1) "1 item" else "${items.size} items"
+        topCard.addView(tv("${policy.displayName} · 100% local ($countLabel)", 12f, colMuted).apply {
             setPadding(0, dp(3), 0, dp(8))
         })
         topCard.addView(pillAction("Clear All History", colDanger) {
@@ -713,7 +870,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
     private fun renderStylesTab() {
         val s = store.getSettings()
         val styleCard = card()
-        styleCard.addView(tv("Per-App Tone Profiles", 18f, colText, bold = true))
+        styleCard.addView(tv("Default Tone Profile", 18f, colText, bold = true))
         StyleProfile.entries.forEach { profile ->
             val active = s.defaultStyle == profile
             val btn = LinearLayout(this).apply {
@@ -751,12 +908,12 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
     }
 
     // =========================================================================
-    // TAB 5: SETTINGS (Engines, Strict Offline, Cloud, Cleanup, Bubble, Privacy)
+    // TAB 4: SETTINGS (Engines, Strict Offline, Cloud, Cleanup, Bubble, Privacy)
     // =========================================================================
     private fun renderSettingsTab() {
         val s = store.getSettings()
 
-        // Language & Engine
+        // Language & Engine (purple = selected/interactive, green = healthy/active status)
         val engCard = card()
         engCard.addView(tv("Language & Speech Engine", 16f, colText, bold = true))
         val langRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lpTop(dp(8)) }
@@ -771,7 +928,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
 
         EngineId.entries.forEach { eid ->
             val active = s.preferredEngine == eid
-            engCard.addView(tv("${if (active) "●  " else "○  "}${eid.displayName}", 13f, if (active) colAccent else colText, bold = active).apply {
+            engCard.addView(tv("${if (active) "●  " else "○  "}${eid.displayName}", 13f, if (active) colPrimaryLight else colText, bold = active).apply {
                 setPadding(dp(4), dp(10), dp(4), dp(6))
                 setOnClickListener {
                     store.saveSettings(store.getSettings().copy(preferredEngine = eid))
@@ -790,32 +947,42 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         })
         cloudCard.addView(toggleRow("Optional Cloud Transcription (OFF by default)", s.cloudTranscriptionEnabled) {
             store.saveSettings(store.getSettings().copy(cloudTranscriptionEnabled = it))
+            renderCurrentTab()
         })
         cloudCard.addView(toggleRow("Optional Cloud AI Cleanup / Rewrite", s.cloudCleanupEnabled) {
             store.saveSettings(store.getSettings().copy(cloudCleanupEnabled = it))
+            renderCurrentTab()
         })
 
-        val baseEt = inputEt("Base URL (https://api.openai.com/v1)").apply { setText(s.cloudBaseUrl) }
-        val keyEt = inputEt(if (vault.hasCloudApiKey()) "API Key saved (Keystore encrypted) — enter to replace" else "API Key (stored encrypted in Keystore)").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        // Hide OpenAI cloud fields when Strict Offline is ON and both Cloud toggles are OFF
+        val showCloudConfig = !s.strictOffline || s.cloudTranscriptionEnabled || s.cloudCleanupEnabled
+        if (showCloudConfig) {
+            val baseEt = inputEt("Base URL (https://api.openai.com/v1)").apply { setText(s.cloudBaseUrl) }
+            val keyEt = inputEt(if (vault.hasCloudApiKey()) "API Key saved (Keystore encrypted) — enter to replace" else "API Key (stored encrypted in Keystore)").apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            cloudCard.addView(spacerH(dp(6))); cloudCard.addView(baseEt)
+            cloudCard.addView(spacerH(dp(6))); cloudCard.addView(keyEt)
+            val kRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lpTop(dp(8)) }
+            kRow.addView(pillAction("Save Cloud Config", colPrimary) {
+                store.saveSettings(store.getSettings().copy(cloudBaseUrl = baseEt.text.toString().trim().ifEmpty { "https://api.openai.com/v1" }))
+                val newKey = keyEt.text.toString().trim()
+                if (newKey.isNotEmpty()) vault.saveCloudApiKey(newKey)
+                toast("Saved encrypted cloud settings")
+                renderCurrentTab()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
+            kRow.addView(spacerW(dp(6)))
+            kRow.addView(pillAction("Clear Key", colDanger) {
+                vault.clearCloudApiKey()
+                toast("API key removed")
+                renderCurrentTab()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.7f) })
+            cloudCard.addView(kRow)
+        } else {
+            cloudCard.addView(tv("● Cloud endpoints hidden while Strict Offline is ON and cloud toggles are OFF.", 11f, colAccent).apply {
+                setPadding(dp(2), dp(6), dp(2), 0)
+            })
         }
-        cloudCard.addView(spacerH(dp(6))); cloudCard.addView(baseEt)
-        cloudCard.addView(spacerH(dp(6))); cloudCard.addView(keyEt)
-        val kRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = lpTop(dp(8)) }
-        kRow.addView(pillAction("Save Cloud Config", colPrimary) {
-            store.saveSettings(store.getSettings().copy(cloudBaseUrl = baseEt.text.toString().trim().ifEmpty { "https://api.openai.com/v1" }))
-            val newKey = keyEt.text.toString().trim()
-            if (newKey.isNotEmpty()) vault.saveCloudApiKey(newKey)
-            toast("Saved encrypted cloud settings")
-            renderCurrentTab()
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
-        kRow.addView(spacerW(dp(6)))
-        kRow.addView(pillAction("Clear Key", colDanger) {
-            vault.clearCloudApiKey()
-            toast("API key removed")
-            renderCurrentTab()
-        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 0.7f) })
-        cloudCard.addView(kRow)
         contentContainer.addView(cloudCard)
 
         // Bubble Visibility & Cleanup toggles
@@ -888,9 +1055,10 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
             dbg.addView(tv("No latency entries yet. No transcript text is ever logged here.", 11f, colMuted))
         } else {
             logs.forEach { e ->
+                val warmLabel = if (e.isWarm) "warm" else "cold"
                 dbg.addView(tv(
-                    "${e.modelId} · ${e.threads}T · stop ${e.stopToInsertMs}ms (wait ${e.partialWaitMs}ms) · ${e.insertMethod}",
-                    11f, colAccent
+                    "${e.modelId} · ${e.threads}T · $warmLabel ${com.flowlite.app.data.LatencyLogEntry.formatLatency(e.warmTotalMs)} (dec ${e.decodeMs}ms + cln ${e.cleanupMs}ms) · ${e.insertMethod}",
+                    11f, if (e.isWarm) colAccent else colWarn
                 ).apply { setPadding(0, dp(2), 0, dp(2)) })
             }
             dbg.addView(pillAction("Clear Latency Log", colElevated) {
@@ -904,7 +1072,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         priv.addView(tv("History Retention", 16f, colText, bold = true))
         RetentionPolicy.entries.forEach { policy ->
             val active = s.retentionPolicy == policy
-            priv.addView(tv("${if (active) "●  " else "○  "}${policy.displayName}", 13f, if (active) colAccent else colText).apply {
+            priv.addView(tv("${if (active) "●  " else "○  "}${policy.displayName}", 13f, if (active) colPrimaryLight else colText).apply {
                 setPadding(dp(4), dp(9), dp(4), dp(9))
                 setOnClickListener {
                     store.saveSettings(store.getSettings().copy(retentionPolicy = policy))
@@ -920,7 +1088,7 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
     override fun onEngineState(engineId: EngineId, listening: Boolean) {
         micActive = listening
         orbBgRef?.colors = if (listening) intArrayOf(colDanger, colOrange) else intArrayOf(colPrimary, colViolet)
-        orbStatusRef?.text = if (listening) "●  LISTENING (${engineId.shortLabel})" else "ACTIVE: ${engineId.shortLabel.uppercase(Locale.ROOT)}"
+        orbStatusRef?.text = if (listening) "● LISTENING (${engineId.shortLabel})" else "● ACTIVE: ${engineId.shortLabel.uppercase(Locale.ROOT)}"
         if (listening) startOrbPulse() else stopOrbPulse()
     }
 

@@ -64,6 +64,21 @@ class WhisperOfflineEngine(
     var lastPartialWaitMs: Long = 0L
         private set
 
+    @Volatile
+    var lastPrepMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastDecodeMs: Long = 0L
+        private set
+
+    @Volatile
+    var lastRunWasWarm: Boolean = false
+        private set
+
+    @Volatile
+    private var hasCompletedFirstDecode: Boolean = false
+
     private val partialRunnable = object : Runnable {
         override fun run() {
             if (!listening.get() || cancelled.get() || stopRequested.get()) return
@@ -186,7 +201,19 @@ class WhisperOfflineEngine(
             lastPartialWaitMs = (workerStartMs - stopClockMs).coerceAtLeast(0L)
             if (cancelled.get() || sessionEpoch.get() != finalEpoch) return@execute
 
+            val prepStartMs = SystemClock.elapsedRealtime()
             val chunks = AudioChunker.chunk(samples, sampleRate = 16_000)
+            val modelId = modelManager.selectModelForLanguage(settings, settings.languageTag)
+            val lang = languageCode(settings.languageTag)
+            val threads = if (settings.whisperThreads == 2) 2 else 4
+            val wasAlreadyWarm = recognizer != null &&
+                loadedModelId == modelId &&
+                loadedLanguage == lang &&
+                loadedThreads == threads &&
+                hasCompletedFirstDecode
+            lastPrepMs = (SystemClock.elapsedRealtime() - prepStartMs).coerceAtLeast(0L)
+
+            val decodeStartMs = SystemClock.elapsedRealtime()
             val pieces = mutableListOf<String>()
             for (chunk in chunks) {
                 if (cancelled.get() || sessionEpoch.get() != finalEpoch) return@execute
@@ -195,6 +222,10 @@ class WhisperOfflineEngine(
                     pieces.add(piece)
                 }
             }
+            lastDecodeMs = (SystemClock.elapsedRealtime() - decodeStartMs).coerceAtLeast(1L)
+            lastRunWasWarm = wasAlreadyWarm
+            hasCompletedFirstDecode = true
+
             // Deduplicate any words repeated across 0.5 s hard-split overlap boundaries
             val text = AudioChunker.joinChunks(pieces)
             val stopToInsertMs = (SystemClock.elapsedRealtime() - stopClockMs).coerceAtLeast(1L)
@@ -226,6 +257,7 @@ class WhisperOfflineEngine(
             loadedModelId = null
             loadedLanguage = null
             loadedThreads = 0
+            hasCompletedFirstDecode = false
         }
     }
 

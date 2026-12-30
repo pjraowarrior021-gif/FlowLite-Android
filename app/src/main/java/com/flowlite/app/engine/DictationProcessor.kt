@@ -142,6 +142,49 @@ class DictationProcessor {
             Regex("\\bthx\\b", RegexOption.IGNORE_CASE) to "thank you"
         )
 
+        // Reporting verbs before "no actually" indicate quoted/reported speech, NOT a backtrack!
+        private val REPORTING_VERB_NO_ACTUALLY_REGEX = Regex(
+            "\\b(told\\s+(?:him|her|me|them|us|you)|said|replied|answered|asked|responded)\\s+no\\s+actually\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        // Clause-level conjunction preceding "wait no" (e.g. "did you check X or wait no check Y")
+        private val CONJUNCTION_BACKTRACK_REGEX = Regex(
+            "\\s+(?:or|and|but)\\s+(?:wait\\s+no|no\\s+actually|sorry\\s+no)\\s+",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val LITERAL_NO_PREDICATE_REGEX = Regex(
+            "\\b(?:is\\s+not|was\\s+not|means|said|answered|replied)\\s+no\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PROFESSIONAL_CONTRACTIONS = listOf(
+            Regex("\\bcan't\\b", RegexOption.IGNORE_CASE) to "cannot",
+            Regex("\\bwon't\\b", RegexOption.IGNORE_CASE) to "will not",
+            Regex("\\bdon't\\b", RegexOption.IGNORE_CASE) to "do not",
+            Regex("\\bdoesn't\\b", RegexOption.IGNORE_CASE) to "does not",
+            Regex("\\bdidn't\\b", RegexOption.IGNORE_CASE) to "did not",
+            Regex("\\bisn't\\b", RegexOption.IGNORE_CASE) to "is not",
+            Regex("\\baren't\\b", RegexOption.IGNORE_CASE) to "are not",
+            Regex("\\bwasn't\\b", RegexOption.IGNORE_CASE) to "was not",
+            Regex("\\bweren't\\b", RegexOption.IGNORE_CASE) to "were not",
+            Regex("\\bi'm\\b", RegexOption.IGNORE_CASE) to "I am",
+            Regex("\\bi'll\\b", RegexOption.IGNORE_CASE) to "I will",
+            Regex("\\bi've\\b", RegexOption.IGNORE_CASE) to "I have",
+            Regex("\\bi'd\\b", RegexOption.IGNORE_CASE) to "I would",
+            Regex("\\bwe're\\b", RegexOption.IGNORE_CASE) to "we are",
+            Regex("\\bthey're\\b", RegexOption.IGNORE_CASE) to "they are",
+            Regex("\\byou're\\b", RegexOption.IGNORE_CASE) to "you are",
+            Regex("\\bit's\\b", RegexOption.IGNORE_CASE) to "it is"
+        )
+
+        private val GROUP_VOCATIVES = setOf("guys", "everyone", "everybody", "team", "folks", "all", "friends", "y'all")
+        private val NON_VOCATIVE_AFTER_GREETING = setOf(
+            "there", "world", "everyone", "everybody", "guys", "team", "folks", "all", "friends",
+            "is", "was", "are", "to", "for", "and", "or", "my", "the", "a", "an", "in", "on", "at", "it", "this", "that"
+        )
+
         private val PROTECTED_TOKEN_REGEX = Regex(
             "(?:https?://\\S+)|(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})|(?:\\b[A-Za-z0-9-]+\\.(?:com|org|net|io|dev|in|ai|js|ts|kt|py|md|json|xml|pdf|edu|gov)\\b)",
             RegexOption.IGNORE_CASE
@@ -236,8 +279,10 @@ class DictationProcessor {
         // Stage 2: Backtrack / Self-correction resolver (strictly guarded)
         if (settings.enableBacktrackCorrections) {
             val (afterCorrection, count) = resolveBacktracks(text)
-            if (count > 0) {
+            if (afterCorrection != text) {
                 text = afterCorrection
+            }
+            if (count > 0) {
                 correctionsApplied += count
                 stages.add("backtrack($count)")
             }
@@ -318,7 +363,16 @@ class DictationProcessor {
             }
         }
 
-        // Stage 9: Contraction fixes & per-app style rules
+        // Stage 8b: Vocative commas (e.g. "hello guys ..." -> "hello guys, ...", "hello trisha ..." -> "hello, Trisha, ...")
+        if (settings.enableSmartPunctuation) {
+            val afterVocative = applyVocativePunctuation(text)
+            if (afterVocative != text) {
+                text = afterVocative
+                stages.add("vocative")
+            }
+        }
+
+        // Stage 9: Contraction fixes & per-app style rules (quoted spans protected!)
         text = fixContractions(text)
         text = applyStyleProfile(text, style)
         stages.add("style(${style.name.lowercase(Locale.ROOT)})")
@@ -374,11 +428,43 @@ class DictationProcessor {
             count++
         }
 
-        // Explicit self-correction triggers
+        // False-positive guard: reporting verb + "no actually" (e.g. "I told him no actually ...")
+        // Preserve the clause and only insert a natural comma after "no".
+        if (REPORTING_VERB_NO_ACTUALLY_REGEX.containsMatchIn(text)) {
+            text = REPORTING_VERB_NO_ACTUALLY_REGEX.replace(text) { m ->
+                "${m.groupValues[1]} no, actually"
+            }
+            return text to 0
+        }
+
+        // Clause-level conjunction + soft backtrack (e.g. "hello trisha did you check the pull request or wait no check the issue tracker instead")
+        val conjMatch = CONJUNCTION_BACKTRACK_REGEX.find(text)
+        if (conjMatch != null) {
+            val left = text.substring(0, conjMatch.range.first).trim()
+            val right = text.substring(conjMatch.range.last + 1).trim()
+            if (left.isNotEmpty() && right.isNotEmpty()) {
+                val leftWords = left.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                val hasQuestionAux = leftWords.any {
+                    it.lowercase(Locale.ROOT) in setOf("did", "do", "does", "can", "could", "would", "should", "is", "are", "was", "were", "will", "have", "has")
+                }
+                val sep = when {
+                    left.last() in listOf('.', '?', '!') -> ""
+                    hasQuestionAux -> "?"
+                    else -> "."
+                }
+                val capRight = right.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+                return "$left$sep $capRight" to 1
+            }
+        }
+
+        // Explicit self-correction triggers (skipped when preceding word is a literal negated predicate)
         var safety = 0
         while (safety++ < 5) {
             val match = SELF_CORRECTION_TRIGGER.find(text) ?: break
             val leftRaw = text.substring(0, match.range.first).trimEnd(',', ';', ' ')
+            if (LITERAL_NO_PREDICATE_REGEX.containsMatchIn(leftRaw)) {
+                break
+            }
             val rightRaw = text.substring(match.range.last + 1).trimStart(',', ' ')
             if (rightRaw.isEmpty()) {
                 text = leftRaw
@@ -451,8 +537,12 @@ class DictationProcessor {
             }
         }
 
+        // Conservative context-guarded filler "like":
+        // - Strip when bracketed by commas (", like,")
+        // - Strip when acting as an approximator before a number/quantifier ("have like three servers")
+        // - NEVER strip after subject/aux/adverb/sense verbs ("I like", "looks like a", "sounds like", etc.)
         val fillerLike = Regex(
-            "(?<=,\\s)like(?=,\\s)|(?<=\\b(?:just|was|is|are|it's|were)\\s)like(?=\\s+(?:a|an|the|so|really|very|totally)\\b)",
+            "(?<=,\\s)like(?=,\\s)|(?<=\\b(?:have|has|had|got|about|maybe|takes?|took|need|needs|want|wants|see|saw|found)\\s)like(?=\\s+(?:\\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty|hundred|thousand|million|a\\s+few|a\\s+hundred|several|some)\\b)",
             RegexOption.IGNORE_CASE
         )
         val likeMatches = fillerLike.findAll(text).count()
@@ -530,6 +620,20 @@ class DictationProcessor {
         }
 
         if (aggressiveDev) {
+            // Convert spoken "user id underscore count" -> "user_id_count" (and "foo underscore bar" -> "foo_bar")
+            text = Regex("\\b([a-zA-Z]+(?:\\s+(?!and|or|the|is|are|was|were|called|named|to|in|on|for|with|a|an)[a-zA-Z0-9]+){0,2})\\s+underscore\\s+([a-zA-Z0-9]+)\\b", RegexOption.IGNORE_CASE)
+                .replace(text) { m ->
+                    val prefixWords = m.groupValues[1].trim().split(Regex("\\s+"))
+                    val last = m.groupValues[2].trim().lowercase(Locale.ROOT)
+                    // Only join the trailing identifier words (skip leading prose like "called")
+                    val leadIdx = prefixWords.indexOfLast {
+                        it.lowercase(Locale.ROOT) in setOf("called", "named", "is", "are", "was", "were", "the", "a", "an", "variable", "field", "function", "method", "column", "key", "flag")
+                    }
+                    val prose = if (leadIdx >= 0) prefixWords.subList(0, leadIdx + 1).joinToString(" ") + " " else ""
+                    val identParts = if (leadIdx >= 0) prefixWords.subList(leadIdx + 1, prefixWords.size) else prefixWords
+                    if (identParts.isEmpty()) m.value
+                    else prose + (identParts.map { it.lowercase(Locale.ROOT) } + last).joinToString("_")
+                }
             text = Regex("\\s+forward slash\\s+", RegexOption.IGNORE_CASE).replace(text, "/")
             text = Regex("\\bdot\\s+(kt|java|py|ts|tsx|js|jsx|json|xml|md|yaml|yml|sql|sh|html|css)\\b", RegexOption.IGNORE_CASE)
                 .replace(text) { ".${it.groupValues[1].lowercase(Locale.ROOT)}" }
@@ -605,12 +709,44 @@ class DictationProcessor {
         return text
     }
 
+    private fun applyVocativePunctuation(input: String): String {
+        val m = Regex("^(hello|hi|hey)\\s+([A-Za-z']+)(?=\\s+[^,;.!?])", RegexOption.IGNORE_CASE).find(input)
+            ?: return input
+        val greeting = m.groupValues[1]
+        val addressee = m.groupValues[2]
+        val lowerAddr = addressee.lowercase(Locale.ROOT)
+        val rest = input.substring(m.range.last + 1)
+        if (lowerAddr in GROUP_VOCATIVES) {
+            // "hello guys what are you doing?" -> "hello guys, what are you doing?"
+            return "$greeting $addressee,$rest"
+        }
+        if (lowerAddr in NON_VOCATIVE_AFTER_GREETING) {
+            return input
+        }
+        // "hello trisha did you check ..." -> "hello, Trisha, did you check ..."
+        val capName = addressee.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.ROOT) else it.toString() }
+        return "$greeting, $capName,$rest"
+    }
+
     private fun applyStyleProfile(input: String, style: StyleProfile): String {
         var text = input
         return when (style) {
             StyleProfile.PROFESSIONAL -> {
+                // Protect quoted spans so verbatim quotes like "I don't want to go." stay untouched!
+                val quoteMask = mutableListOf<String>()
+                text = Regex("\"[^\"]*\"").replace(text) { m ->
+                    val idx = quoteMask.size
+                    quoteMask.add(m.value)
+                    "FLQUOTEPROT${idx}END"
+                }
                 for ((regex, rep) in FORMAL_EXPANSIONS) {
                     text = regex.replace(text, rep)
+                }
+                for ((regex, rep) in PROFESSIONAL_CONTRACTIONS) {
+                    text = regex.replace(text, rep)
+                }
+                quoteMask.forEachIndexed { idx, value ->
+                    text = text.replace("FLQUOTEPROT${idx}END", value)
                 }
                 text
             }
@@ -631,7 +767,7 @@ class DictationProcessor {
             .replace(Regex("\\.{2,}(?!\\.)"), ".")
             .replace(Regex("\\(\\s+"), "(")
             .replace(Regex("\\s+\\)"), ")")
-            .replace(Regex("\"\\s+([^\"]+)\\s+\""), "\"$1\"")
+            .replace(Regex("\"\\s*([^\"]*?)\\s*\""), "\"$1\"")
             .replace(Regex(" *\\n *"), "\n")
             .replace(Regex(" {2,}"), " ")
             .trim()
@@ -658,6 +794,10 @@ class DictationProcessor {
         if (input.contains("\n")) return input
         val last = input.last()
         if (last in listOf('.', '!', '?', '…', ':')) return input
+        // Do not append an extra period after a sentence that already closes with ." / !" / ?"
+        if (last == '"' && input.length >= 2 && input[input.length - 2] in listOf('.', '!', '?', '…')) {
+            return input
+        }
 
         val firstWord = input.trimStart().split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT) ?: ""
         val looksLikeStatement = QUESTION_FALSE_POSITIVE_PATTERNS.any { it.containsMatchIn(input.trimStart()) }
