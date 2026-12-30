@@ -17,12 +17,13 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Default offline speech engine powered by sherpa-onnx Whisper (int8).
- * v3.1 fixes:
- * - Silence-based AudioChunker so recordings > 30 s never lose words.
- * - Atomic sessionEpoch cancels/skips queued partial decodes immediately on stop.
- * - Respects enableLivePartials setting (can disable partials completely).
- * - Partials decode only the latest 10 s window so long recordings stay responsive.
- * - Uses separate single-thread executor for partials vs final decode priority check.
+ * v3.2 updates:
+ * - Uses ONE single-thread executor (`worker`) for both partials and final decode; atomic
+ *   `sessionEpoch` skips queued stale partials immediately on stop (no separate executor).
+ * - Measures `partialWaitMs` (queue wait before final decode starts) for latency logging.
+ * - Uses AudioChunker.joinChunks() to remove duplicated words from 0.5 s hard-split overlap.
+ * - Warns and auto-commits when AudioPcmRecorder reaches the 300 s limit.
+ * - Honors debug `whisperThreads` setting (2 or 4).
  */
 class WhisperOfflineEngine(
     context: Context,
@@ -41,6 +42,7 @@ class WhisperOfflineEngine(
     private var recognizer: OfflineRecognizer? = null
     private var loadedModelId: String? = null
     private var loadedLanguage: String? = null
+    private var loadedThreads: Int = 0
 
     private val listening = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
@@ -49,6 +51,18 @@ class WhisperOfflineEngine(
     private var sessionStartMs = 0L
     private var activeListener: SpeechEngineListener? = null
     private var activeSettings = FlowSettings()
+
+    @Volatile
+    var lastModelId: String = ""
+        private set
+
+    @Volatile
+    var lastThreadsUsed: Int = 0
+        private set
+
+    @Volatile
+    var lastPartialWaitMs: Long = 0L
+        private set
 
     private val partialRunnable = object : Runnable {
         override fun run() {
@@ -93,8 +107,9 @@ class WhisperOfflineEngine(
     override fun warmUp(settings: FlowSettings) {
         val modelId = modelManager.selectModelForLanguage(settings, settings.languageTag)
         val lang = languageCode(settings.languageTag)
+        val threads = if (settings.whisperThreads == 2) 2 else 4
         if (!modelManager.isModelInstalled(modelId)) return
-        worker.execute { ensureLoaded(modelId, lang) }
+        worker.execute { ensureLoaded(modelId, lang, threads) }
     }
 
     override fun start(settings: FlowSettings, listener: SpeechEngineListener) {
@@ -102,6 +117,7 @@ class WhisperOfflineEngine(
         activeListener = listener
         cancelled.set(false)
         stopRequested.set(false)
+        lastPartialWaitMs = 0L
         sessionEpoch.incrementAndGet()
 
         val modelId = modelManager.selectModelForLanguage(settings, settings.languageTag)
@@ -126,6 +142,14 @@ class WhisperOfflineEngine(
                         mainHandler.post { stopAndCommit() }
                     }
                 }
+            },
+            onMaxDurationReached = {
+                mainHandler.post {
+                    if (listening.get() && !cancelled.get()) {
+                        listener.onError("300 s recording limit reached — stopping and inserting.")
+                        stopAndCommit()
+                    }
+                }
             }
         )
         if (!ok) return
@@ -135,7 +159,8 @@ class WhisperOfflineEngine(
         listener.onEngineState(id, true)
 
         val lang = languageCode(settings.languageTag)
-        worker.execute { ensureLoaded(modelId, lang) }
+        val threads = if (settings.whisperThreads == 2) 2 else 4
+        worker.execute { ensureLoaded(modelId, lang, threads) }
         if (settings.enableLivePartials) {
             mainHandler.postDelayed(partialRunnable, 2400L)
         }
@@ -157,18 +182,21 @@ class WhisperOfflineEngine(
         if (samples.size < 1600 || cancelled.get()) return
 
         worker.execute {
+            val workerStartMs = SystemClock.elapsedRealtime()
+            lastPartialWaitMs = (workerStartMs - stopClockMs).coerceAtLeast(0L)
             if (cancelled.get() || sessionEpoch.get() != finalEpoch) return@execute
+
             val chunks = AudioChunker.chunk(samples, sampleRate = 16_000)
-            val sb = StringBuilder()
+            val pieces = mutableListOf<String>()
             for (chunk in chunks) {
                 if (cancelled.get() || sessionEpoch.get() != finalEpoch) return@execute
                 val piece = decodeSingleChunk(chunk, settings)?.trim().orEmpty()
                 if (piece.isNotEmpty()) {
-                    if (sb.isNotEmpty()) sb.append(' ')
-                    sb.append(piece)
+                    pieces.add(piece)
                 }
             }
-            val text = sb.toString().trim()
+            // Deduplicate any words repeated across 0.5 s hard-split overlap boundaries
+            val text = AudioChunker.joinChunks(pieces)
             val stopToInsertMs = (SystemClock.elapsedRealtime() - stopClockMs).coerceAtLeast(1L)
             if (!cancelled.get() && sessionEpoch.get() == finalEpoch && text.isNotEmpty()) {
                 mainHandler.post { listener?.onFinalText(text, durationMs, stopToInsertMs, id) }
@@ -197,18 +225,25 @@ class WhisperOfflineEngine(
             recognizer = null
             loadedModelId = null
             loadedLanguage = null
+            loadedThreads = 0
         }
     }
 
-    private fun ensureLoaded(modelId: String, lang: String): Boolean {
-        if (recognizer != null && loadedModelId == modelId && loadedLanguage == lang) {
+    private fun ensureLoaded(modelId: String, lang: String, threads: Int): Boolean {
+        val safeThreads = if (threads == 2) 2 else 4
+        if (recognizer != null &&
+            loadedModelId == modelId &&
+            loadedLanguage == lang &&
+            loadedThreads == safeThreads
+        ) {
+            lastModelId = modelId
+            lastThreadsUsed = safeThreads
             return true
         }
         val paths = modelManager.resolvePaths(modelId) ?: return false
         runCatching { recognizer?.release() }
         recognizer = null
 
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val whisperConfig = OfflineWhisperModelConfig(
             encoder = paths.first,
             decoder = paths.second,
@@ -219,7 +254,7 @@ class WhisperOfflineEngine(
         val modelConfig = OfflineModelConfig(
             whisper = whisperConfig,
             tokens = paths.third,
-            numThreads = threads,
+            numThreads = safeThreads,
             debug = false,
             provider = "cpu"
         )
@@ -231,6 +266,9 @@ class WhisperOfflineEngine(
             recognizer = OfflineRecognizer(assetManager = null, config = config)
             loadedModelId = modelId
             loadedLanguage = lang
+            loadedThreads = safeThreads
+            lastModelId = modelId
+            lastThreadsUsed = safeThreads
             true
         }.getOrElse {
             mainHandler.post { activeListener?.onError("Failed to load Whisper model.") }
@@ -241,7 +279,8 @@ class WhisperOfflineEngine(
     private fun decodeSingleChunk(samples: FloatArray, settings: FlowSettings): String? {
         val modelId = modelManager.selectModelForLanguage(settings, settings.languageTag)
         val lang = languageCode(settings.languageTag)
-        if (!ensureLoaded(modelId, lang)) return null
+        val threads = if (settings.whisperThreads == 2) 2 else 4
+        if (!ensureLoaded(modelId, lang, threads)) return null
         val rec = recognizer ?: return null
         return runCatching {
             val stream = rec.createStream()

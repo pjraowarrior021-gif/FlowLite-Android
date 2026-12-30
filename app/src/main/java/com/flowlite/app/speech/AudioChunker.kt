@@ -87,4 +87,53 @@ object AudioChunker {
         }
         return sqrt(sumSq / count).toFloat()
     }
+
+    /**
+     * Removes duplicated words at chunk boundaries introduced by the 0.5 s hard-split overlap.
+     * Compares trailing words of `prev` against leading words of `next` case- and
+     * punctuation-insensitively while preserving Unicode (including Kannada) words intact.
+     */
+    fun dedupeOverlap(prev: String, next: String, maxOverlapWords: Int = 6): String {
+        val p = prev.trim()
+        val n = next.trim()
+        if (p.isEmpty()) return n
+        if (n.isEmpty()) return p
+
+        val prevWords = p.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val nextWords = n.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val maxK = minOf(maxOverlapWords, prevWords.size, nextWords.size)
+
+        var matched = 0
+        for (k in maxK downTo 1) {
+            var allEqual = true
+            for (i in 0 until k) {
+                val a = normalizeOverlapToken(prevWords[prevWords.size - k + i])
+                val b = normalizeOverlapToken(nextWords[i])
+                if (a.isEmpty() || a != b) {
+                    allEqual = false
+                    break
+                }
+            }
+            if (allEqual) {
+                matched = k
+                break
+            }
+        }
+
+        if (matched == 0) return "$p $n"
+        val trimmedNext = nextWords.drop(matched).joinToString(" ")
+        return if (trimmedNext.isEmpty()) p else "$p $trimmedNext"
+    }
+
+    fun joinChunks(chunks: List<String>, maxOverlapWords: Int = 6): String {
+        var acc = ""
+        for (chunk in chunks) {
+            acc = dedupeOverlap(acc, chunk, maxOverlapWords)
+        }
+        return acc.trim()
+    }
+
+    private fun normalizeOverlapToken(token: String): String =
+        token.lowercase()
+            .trim { it in ".,!?;:\"'()[]{}—–-…" }
 }

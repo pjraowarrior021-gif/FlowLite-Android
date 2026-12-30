@@ -82,6 +82,7 @@ class FlowOverlayService : Service(), SpeechEngineListener {
     private var activeAppPackage = ""
     private var currentEngineLabel = "Whisper"
     private var bubbleAttached = false
+    private var pendingTargetSnapshot: FieldTargetSnapshot? = null
 
     private val fieldReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -116,7 +117,36 @@ class FlowOverlayService : Service(), SpeechEngineListener {
             }
         }
         createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification(listening = false))
+
+        val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            Toast.makeText(this, "Microphone permission required to start bubble.", Toast.LENGTH_SHORT).show()
+            stopSelf()
+            return
+        }
+
+        val fgStarted = try {
+            startForeground(NOTIF_ID, buildNotification(listening = false))
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (t: Throwable) {
+            // Handles ForegroundServiceStartNotAllowedException on API 31+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                t is android.app.ForegroundServiceStartNotAllowedException
+            ) {
+                false
+            } else {
+                false
+            }
+        }
+        if (!fgStarted) {
+            Toast.makeText(this, "Could not start FlowLite bubble in background. Open the app first.", Toast.LENGTH_SHORT).show()
+            stopSelf()
+            return
+        }
 
         val filter = IntentFilter().apply {
             addAction(FlowAccessibilityService.ACTION_FIELD_STATE)
@@ -134,12 +164,17 @@ class FlowOverlayService : Service(), SpeechEngineListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_OVERLAY) {
+        // Never attempt sticky restart from background on Android 14/15 microphone FGS rules
+        if (intent == null || intent.action == ACTION_STOP_OVERLAY) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!isRunning) {
             stopSelf()
             return START_NOT_STICKY
         }
         if (!bubbleAttached) tryAttachBubble()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun tryAttachBubble() {
@@ -336,6 +371,7 @@ class FlowOverlayService : Service(), SpeechEngineListener {
     private fun startSession() {
         val settings = store.getSettings()
         if (!lifecycleGuard.acquireForDictation()) return
+        pendingTargetSnapshot = FlowAccessibilityService.instance?.captureCurrentTargetSnapshot()
         val (_, note) = engineRouter.start(settings, this)
         if (note != null) {
             Toast.makeText(this, note, Toast.LENGTH_SHORT).show()
@@ -343,11 +379,14 @@ class FlowOverlayService : Service(), SpeechEngineListener {
     }
 
     private fun stopAndCommitSession() {
+        pendingTargetSnapshot = FlowAccessibilityService.instance?.captureCurrentTargetSnapshot()
+            ?: pendingTargetSnapshot
         engineRouter.stopAndCommit()
         lifecycleGuard.releaseAfterDictation()
     }
 
     private fun cancelSession(toastMessage: String?) {
+        pendingTargetSnapshot = null
         engineRouter.cancel()
         lifecycleGuard.releaseAfterDictation()
         if (!toastMessage.isNullOrBlank()) {
@@ -408,7 +447,11 @@ class FlowOverlayService : Service(), SpeechEngineListener {
     ) {
         lifecycleGuard.releaseAfterDictation()
         val settings = store.getSettings()
-        val pkg = activeAppPackage.ifBlank { FlowAccessibilityService.lastFocusedPackage }
+        val targetSnapshot = pendingTargetSnapshot
+        pendingTargetSnapshot = null
+
+        val pkg = targetSnapshot?.packageName?.ifBlank { activeAppPackage }
+            ?: activeAppPackage.ifBlank { FlowAccessibilityService.lastFocusedPackage }
         val style = StyleProfiles.resolveStyle(pkg, store.getAppStyleOverrides(), settings.defaultStyle)
         val res = processor.process(
             rawText = rawText,
@@ -419,14 +462,46 @@ class FlowOverlayService : Service(), SpeechEngineListener {
         )
         if (res.cleanedText.isBlank()) return
 
-        val inserted = FlowAccessibilityService.instance?.insertText(res.cleanedText) ?: false
-        if (!inserted) {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("FlowLite", res.cleanedText))
-            Toast.makeText(this, "Copied (${stopToInsertMs}ms) — tap Paste", Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(this, "Inserted in ${stopToInsertMs}ms", Toast.LENGTH_SHORT).show()
+        val a11y = FlowAccessibilityService.instance
+        val outcome = a11y?.insertText(res.cleanedText, expectedTarget = targetSnapshot)
+            ?: FlowAccessibilityService.InsertOutcome.FAILED
+
+        when (outcome) {
+            FlowAccessibilityService.InsertOutcome.INSERTED_IME,
+            FlowAccessibilityService.InsertOutcome.INSERTED_SET_TEXT -> {
+                Toast.makeText(this, "Inserted in ${stopToInsertMs}ms", Toast.LENGTH_SHORT).show()
+            }
+            FlowAccessibilityService.InsertOutcome.INSERTED_PASTE -> {
+                Toast.makeText(this, "Inserted via paste (${stopToInsertMs}ms) — text may remain on clipboard", Toast.LENGTH_SHORT).show()
+            }
+            FlowAccessibilityService.InsertOutcome.BLOCKED_TARGET_CHANGED -> {
+                copyFallbackSensitive(a11y, res.cleanedText)
+                Toast.makeText(this, "Field or chat changed — copied to clipboard (${stopToInsertMs}ms)", Toast.LENGTH_LONG).show()
+            }
+            FlowAccessibilityService.InsertOutcome.BLOCKED_SENSITIVE -> {
+                copyFallbackSensitive(a11y, res.cleanedText)
+                Toast.makeText(this, "Sensitive field blocked — copied to clipboard", Toast.LENGTH_LONG).show()
+            }
+            FlowAccessibilityService.InsertOutcome.FAILED -> {
+                copyFallbackSensitive(a11y, res.cleanedText)
+                Toast.makeText(this, "Copied to clipboard (${stopToInsertMs}ms) — tap Paste", Toast.LENGTH_LONG).show()
+            }
         }
+
+        // Privacy-preserving local latency log (strictly NO transcript text)
+        val whisperEngine = engineRouter.whisperEngine
+        store.recordLatencyLog(
+            com.flowlite.app.data.LatencyLogEntry(
+                timestampMs = System.currentTimeMillis(),
+                engine = engineId.name,
+                modelId = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastModelId else engineId.shortLabel,
+                threads = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastThreadsUsed else 0,
+                audioDurationMs = durationMs,
+                partialWaitMs = if (engineId == EngineId.WHISPER_OFFLINE) whisperEngine.lastPartialWaitMs else 0L,
+                stopToInsertMs = stopToInsertMs,
+                insertMethod = outcome.name
+            )
+        )
 
         store.recordSession(
             HistoryItem(
@@ -443,6 +518,24 @@ class FlowOverlayService : Service(), SpeechEngineListener {
                 stopToInsertMs = stopToInsertMs
             )
         )
+    }
+
+    private fun copyFallbackSensitive(a11y: FlowAccessibilityService?, text: String) {
+        if (a11y != null) {
+            a11y.copySensitiveToClipboard(text)
+            return
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText("FlowLite-${System.nanoTime()}", text).apply {
+            description.extras = android.os.PersistableBundle().apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                } else {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+            }
+        }
+        cm.setPrimaryClip(clip)
     }
 
     override fun onRmsChanged(rmsdB: Float) {

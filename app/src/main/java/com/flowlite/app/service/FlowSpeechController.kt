@@ -32,14 +32,21 @@ class FlowSpeechController(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val coordinator = StopCommitCoordinator(StopCommitCoordinator.DEFAULT_STOP_TIMEOUT_MS)
     private var recognizer: SpeechRecognizer? = null
-    private var isActiveSession = false
     private var sessionStartMs = 0L
-    private var accumulatedSegments = mutableListOf<String>()
+    private var pendingStopDurationMs = 0L
     private var activeSettings = FlowSettings()
 
     private val maxSessionRunnable = Runnable {
-        if (isActiveSession) stopAndCommit()
+        if (coordinator.state == StopCommitCoordinator.State.LISTENING) stopAndCommit()
+    }
+
+    private val stopTimeoutRunnable = Runnable {
+        val text = coordinator.onStopTimeout()
+        if (text != null) {
+            finalizeCommit(text)
+        }
     }
 
     fun start(settings: FlowSettings) {
@@ -49,9 +56,10 @@ class FlowSpeechController(
             return
         }
         mainHandler.post {
-            accumulatedSegments.clear()
+            mainHandler.removeCallbacks(stopTimeoutRunnable)
+            coordinator.onStart()
             sessionStartMs = System.currentTimeMillis()
-            isActiveSession = true
+            pendingStopDurationMs = 0L
             listener.onListeningStateChanged(true)
             mainHandler.removeCallbacks(maxSessionRunnable)
             mainHandler.postDelayed(maxSessionRunnable, settings.maxSessionSeconds * 1000L)
@@ -61,33 +69,40 @@ class FlowSpeechController(
 
     fun stopAndCommit() {
         mainHandler.post {
-            if (!isActiveSession) return@post
-            isActiveSession = false
+            if (!coordinator.requestStop()) return@post
             mainHandler.removeCallbacks(maxSessionRunnable)
-            runCatching { recognizer?.stopListening() }
-            val duration = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(500L)
-            val combined = accumulatedSegments.joinToString(" ").trim()
-            accumulatedSegments.clear()
+            pendingStopDurationMs = (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(500L)
             listener.onListeningStateChanged(false)
-            destroyRecognizer()
-            if (combined.isNotEmpty()) {
-                listener.onFinalTranscript(combined, duration)
-            }
+            // Keep recognizer alive so final onResults() can arrive before destroyRecognizer().
+            runCatching { recognizer?.stopListening() }
+            mainHandler.removeCallbacks(stopTimeoutRunnable)
+            mainHandler.postDelayed(stopTimeoutRunnable, coordinator.stopTimeoutMs)
         }
     }
 
     fun cancel() {
         mainHandler.post {
-            isActiveSession = false
+            coordinator.cancel()
             mainHandler.removeCallbacks(maxSessionRunnable)
-            accumulatedSegments.clear()
+            mainHandler.removeCallbacks(stopTimeoutRunnable)
             runCatching { recognizer?.cancel() }
             destroyRecognizer()
             listener.onListeningStateChanged(false)
         }
     }
 
-    fun isListening(): Boolean = isActiveSession
+    fun isListening(): Boolean = coordinator.state == StopCommitCoordinator.State.LISTENING
+
+    private fun finalizeCommit(combined: String) {
+        mainHandler.removeCallbacks(stopTimeoutRunnable)
+        val duration = pendingStopDurationMs.takeIf { it > 0L }
+            ?: (System.currentTimeMillis() - sessionStartMs).coerceAtLeast(500L)
+        pendingStopDurationMs = 0L
+        destroyRecognizer()
+        if (combined.isNotEmpty()) {
+            listener.onFinalTranscript(combined, duration)
+        }
+    }
 
     private fun createAndListen() {
         destroyRecognizer()
@@ -126,8 +141,11 @@ class FlowSpeechController(
                     ?.trim()
                     .orEmpty()
                 if (partial.isNotEmpty()) {
-                    val preview = (accumulatedSegments + partial).joinToString(" ")
-                    listener.onPartialTranscript(preview)
+                    coordinator.onPartial(partial)
+                    val preview = coordinator.currentPreview(partial)
+                    if (preview.isNotEmpty()) {
+                        listener.onPartialTranscript(preview)
+                    }
                 }
             }
 
@@ -137,27 +155,42 @@ class FlowSpeechController(
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
-                if (segment.isNotEmpty()) {
-                    accumulatedSegments.add(segment)
+                val committed = coordinator.onFinalSegment(segment)
+                if (committed != null) {
+                    finalizeCommit(committed)
+                    return
                 }
-                if (isActiveSession) {
-                    if (activeSettings.autoStopOnPause && accumulatedSegments.isNotEmpty()) {
+                if (coordinator.state == StopCommitCoordinator.State.LISTENING) {
+                    val hasSegments = coordinator.currentPreview("").isNotEmpty()
+                    if (activeSettings.autoStopOnPause && hasSegments) {
                         stopAndCommit()
                     } else {
-                        mainHandler.postDelayed({ if (isActiveSession) createAndListen() }, 120L)
+                        mainHandler.postDelayed({
+                            if (coordinator.state == StopCommitCoordinator.State.LISTENING) createAndListen()
+                        }, 120L)
                     }
                 }
             }
 
             override fun onError(error: Int) {
-                if (!isActiveSession) return
+                if (coordinator.state == StopCommitCoordinator.State.WAITING_FINAL) {
+                    val committed = coordinator.onErrorWhileWaiting()
+                    if (committed != null) {
+                        finalizeCommit(committed)
+                    }
+                    return
+                }
+                if (coordinator.state != StopCommitCoordinator.State.LISTENING) return
                 when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH,
                     SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                        if (activeSettings.autoStopOnPause && accumulatedSegments.isNotEmpty()) {
+                        val hasSegments = coordinator.currentPreview("").isNotEmpty()
+                        if (activeSettings.autoStopOnPause && hasSegments) {
                             stopAndCommit()
                         } else {
-                            mainHandler.postDelayed({ if (isActiveSession) createAndListen() }, 180L)
+                            mainHandler.postDelayed({
+                                if (coordinator.state == StopCommitCoordinator.State.LISTENING) createAndListen()
+                            }, 180L)
                         }
                     }
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {

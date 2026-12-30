@@ -32,6 +32,7 @@ class FlowStore(context: Context) {
         private const val KEY_LAST_TRANSCRIPTION = "last_transcription"
         private const val KEY_UNDO_TEXT = "undo_last_text"
         private const val KEY_UNDO_PKG = "undo_last_pkg"
+        private const val KEY_LATENCY_LOG = "latency_log_json"
         private const val MAX_HISTORY_ITEMS = 250
         private const val ONE_DAY_MS = 24L * 60L * 60L * 1000L
     }
@@ -55,7 +56,8 @@ class FlowStore(context: Context) {
                 bubbleVisibilityMode = BubbleVisibilityMode.entries.find { it.name == o.optString("bubbleVisibilityMode") }
                     ?: BubbleVisibilityMode.INPUT_FOCUSED,
                 preferOffline = o.optBoolean("preferOffline", true),
-                enableLivePartials = o.optBoolean("enableLivePartials", true),
+                enableLivePartials = o.optBoolean("enableLivePartials", false),
+                whisperThreads = if (o.optInt("whisperThreads", 4) == 2) 2 else 4,
                 holdToTalkEnabled = o.optBoolean("holdToTalkEnabled", false),
                 autoStopOnPause = o.optBoolean("autoStopOnPause", true),
                 pauseTimeoutMs = o.optLong("pauseTimeoutMs", 1600L).coerceIn(1000L, 3500L),
@@ -98,6 +100,7 @@ class FlowStore(context: Context) {
             put("bubbleVisibilityMode", s.bubbleVisibilityMode.name)
             put("preferOffline", s.preferOffline)
             put("enableLivePartials", s.enableLivePartials)
+            put("whisperThreads", if (s.whisperThreads == 2) 2 else 4)
             put("holdToTalkEnabled", s.holdToTalkEnabled)
             put("autoStopOnPause", s.autoStopOnPause)
             put("pauseTimeoutMs", s.pauseTimeoutMs)
@@ -331,5 +334,18 @@ class FlowStore(context: Context) {
             put("lastLatencyMs", s.lastLatencyMs)
         }
         prefs.edit().putString(KEY_STATS, o.toString()).apply()
+    }
+
+    fun recordLatencyLog(entry: LatencyLogEntry) {
+        val current = getLatencyLog().toMutableList()
+        current.add(0, entry)
+        prefs.edit().putString(KEY_LATENCY_LOG, LatencyLogEntry.serialize(current)).apply()
+    }
+
+    fun getLatencyLog(): List<LatencyLogEntry> =
+        LatencyLogEntry.parse(prefs.getString(KEY_LATENCY_LOG, null))
+
+    fun clearLatencyLog() {
+        prefs.edit().remove(KEY_LATENCY_LOG).apply()
     }
 }

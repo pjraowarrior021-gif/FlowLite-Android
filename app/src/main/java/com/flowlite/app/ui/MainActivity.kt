@@ -381,7 +381,10 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
             val last = store.getLastTranscription()
             if (last.isBlank()) toast("No previous transcription")
             else {
-                val ok = FlowAccessibilityService.instance?.insertText(last) ?: false
+                val outcome = FlowAccessibilityService.instance?.insertText(last)
+                val ok = outcome == FlowAccessibilityService.InsertOutcome.INSERTED_IME ||
+                    outcome == FlowAccessibilityService.InsertOutcome.INSERTED_SET_TEXT ||
+                    outcome == FlowAccessibilityService.InsertOutcome.INSERTED_PASTE
                 if (!ok) copyText(last)
                 else toast("Inserted last transcription")
             }
@@ -859,6 +862,43 @@ class MainActivity : AppCompatActivity(), SpeechEngineListener {
         opts.addView(toggleRow("Whisper Quiet Mode", s.whisperQuietMode) { store.saveSettings(store.getSettings().copy(whisperQuietMode = it)) })
         opts.addView(toggleRow("Hide in Banking/UPI Apps", s.hideInBankingApps) { store.saveSettings(store.getSettings().copy(hideInBankingApps = it)) })
         contentContainer.addView(opts)
+
+        val dbg = card()
+        dbg.addView(tv("Debug: Performance & Latency Log", 16f, colText, bold = true))
+        dbg.addView(tv("Whisper CPU threads (2 = cooler/battery, 4 = faster decode):", 11f, colMuted).apply {
+            setPadding(0, dp(4), 0, dp(6))
+        })
+        val thRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = lpBottom(dp(8))
+        }
+        listOf(2, 4).forEach { count ->
+            val active = s.whisperThreads == count
+            thRow.addView(pillAction(
+                "$count threads",
+                if (active) colPrimary else colElevated
+            ) {
+                store.saveSettings(store.getSettings().copy(whisperThreads = count))
+                renderCurrentTab()
+            }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) } })
+        }
+        dbg.addView(thRow)
+        val logs = store.getLatencyLog().take(5)
+        if (logs.isEmpty()) {
+            dbg.addView(tv("No latency entries yet. No transcript text is ever logged here.", 11f, colMuted))
+        } else {
+            logs.forEach { e ->
+                dbg.addView(tv(
+                    "${e.modelId} · ${e.threads}T · stop ${e.stopToInsertMs}ms (wait ${e.partialWaitMs}ms) · ${e.insertMethod}",
+                    11f, colAccent
+                ).apply { setPadding(0, dp(2), 0, dp(2)) })
+            }
+            dbg.addView(pillAction("Clear Latency Log", colElevated) {
+                store.clearLatencyLog()
+                renderCurrentTab()
+            }.apply { layoutParams = lpTop(dp(8)).apply { height = dp(36) } })
+        }
+        contentContainer.addView(dbg)
 
         val priv = card()
         priv.addView(tv("History Retention", 16f, colText, bold = true))

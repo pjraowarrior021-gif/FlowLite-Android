@@ -25,13 +25,16 @@ class AudioPcmRecorder(
     @Volatile
     private var running = false
     private val lock = Any()
-    private var pcmFloatBuffer = ArrayList<Float>(sampleRateHz * 10)
+    private var pcmBuffer = FloatArray(sampleRateHz * 10)
+    private var pcmSize = 0
+    private var maxDurationNotified = false
 
     @SuppressLint("MissingPermission")
     fun start(
         onRmsDb: (Float) -> Unit,
         onError: (String) -> Unit,
-        onFrameRms: ((rms: Float, frameDurationMs: Long) -> Unit)? = null
+        onFrameRms: ((rms: Float, frameDurationMs: Long) -> Unit)? = null,
+        onMaxDurationReached: (() -> Unit)? = null
     ): Boolean {
         if (running) return true
         val minBuf = AudioRecord.getMinBufferSize(
@@ -59,7 +62,8 @@ class AudioPcmRecorder(
             return false
         }
 
-        synchronized(lock) { pcmFloatBuffer.clear() }
+        synchronized(lock) { clearBufferLocked() }
+        maxDurationNotified = false
         audioRecord = recorder
         running = true
         recorder.startRecording()
@@ -73,13 +77,21 @@ class AudioPcmRecorder(
                     if (read <= 0) continue
 
                     var sumSq = 0.0
+                    var hitLimitNow = false
                     synchronized(lock) {
-                        if (pcmFloatBuffer.size + read <= maxSamples) {
-                            for (i in 0 until read) {
+                        val remaining = maxSamples - pcmSize
+                        val toCopy = read.coerceAtMost(remaining.coerceAtLeast(0))
+                        if (toCopy > 0) {
+                            ensureCapacityLocked(pcmSize + toCopy, maxSamples)
+                            for (i in 0 until toCopy) {
                                 val f = shortBuf[i] / 32768.0f
-                                pcmFloatBuffer.add(f)
+                                pcmBuffer[pcmSize++] = f
                                 sumSq += (f * f)
                             }
+                        }
+                        if (pcmSize >= maxSamples && !maxDurationNotified) {
+                            maxDurationNotified = true
+                            hitLimitNow = true
                         }
                     }
                     val rms = sqrt(sumSq / read.coerceAtLeast(1)).toFloat()
@@ -87,6 +99,9 @@ class AudioPcmRecorder(
                     onRmsDb(db)
                     val frameMs = (read * 1000L) / sampleRateHz
                     onFrameRms?.invoke(rms, frameMs)
+                    if (hitLimitNow) {
+                        onMaxDurationReached?.invoke()
+                    }
                 }
             } catch (_: Throwable) {
                 // Handled gracefully when stopped/cancelled
@@ -98,8 +113,19 @@ class AudioPcmRecorder(
         return true
     }
 
+    private fun ensureCapacityLocked(needed: Int, maxSamples: Int) {
+        if (needed <= pcmBuffer.size) return
+        val newCap = maxOf(needed, pcmBuffer.size * 2).coerceAtMost(maxSamples)
+        pcmBuffer = pcmBuffer.copyOf(newCap)
+    }
+
+    private fun clearBufferLocked() {
+        pcmBuffer.fill(0f, 0, pcmSize)
+        pcmSize = 0
+    }
+
     fun snapshotSamples(): FloatArray = synchronized(lock) {
-        FloatArray(pcmFloatBuffer.size) { pcmFloatBuffer[it] }
+        pcmBuffer.copyOfRange(0, pcmSize)
     }
 
     fun stopAndDrain(): FloatArray {
@@ -111,8 +137,8 @@ class AudioPcmRecorder(
         recordThread = null
         runCatching { rec?.release() }
         return synchronized(lock) {
-            val out = FloatArray(pcmFloatBuffer.size) { pcmFloatBuffer[it] }
-            pcmFloatBuffer.clear()
+            val out = pcmBuffer.copyOfRange(0, pcmSize)
+            clearBufferLocked()
             out
         }
     }
@@ -125,7 +151,7 @@ class AudioPcmRecorder(
         runCatching { recordThread?.join(300L) }
         recordThread = null
         runCatching { rec?.release() }
-        synchronized(lock) { pcmFloatBuffer.clear() }
+        synchronized(lock) { clearBufferLocked() }
     }
 
     companion object {
