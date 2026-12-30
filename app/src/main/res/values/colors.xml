@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wispr Flow inspired obsidian & violet-indigo design tokens -->
+    <color name="fl_bg">#0A0B0E</color>
+    <color name="fl_surface">#12141A</color>
+    <color name="fl_surface_elevated">#1A1D26</color>
+    <color name="fl_border">#23262F</color>
+    <color name="fl_primary">#6366F1</color>
+    <color name="fl_primary_light">#818CF8</color>
+    <color name="fl_violet">#8B5CF6</color>
+    <color name="fl_primary_soft">#1E1B4B</color>
+    <color name="fl_accent">#10B981</color>
+    <color name="fl_accent_bg">#0B1F18</color>
+    <color name="fl_danger">#EF4444</color>
+    <color name="fl_warning">#F59E0B</color>
+    <color name="fl_text">#F4F6FA</color>
+    <color name="fl_text_muted">#8E95A5</color>
+</resources>

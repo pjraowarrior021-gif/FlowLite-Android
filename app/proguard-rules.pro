@@ -1,0 +1,5 @@
+-keep class com.flowlite.app.model.** { *; }
+-keep class com.flowlite.app.engine.** { *; }
+-keep class com.flowlite.app.speech.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-dontwarn com.k2fsa.sherpa.onnx.**

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FlowLite</string>
+    <string name="accessibility_service_label">FlowLite Voice Bubble</string>
+    <string name="accessibility_service_description">Detects focused non-password input fields and keyboard visibility so the FlowLite floating bubble can appear, aborts dictation if focus changes mid-recording, and inserts cleaned text at the cursor. Never reads or stores content from other apps.</string>
+    <string name="ime_service_label">FlowLite Voice Keyboard</string>
+    <string name="ime_subtype_label">FlowLite Voice</string>
+    <string name="notif_channel_name">FlowLite Dictation</string>
+    <string name="notif_ready_title">FlowLite bubble ready</string>
+    <string name="notif_ready_text">Tap the floating bubble in any input field to dictate offline.</string>
+    <string name="notif_listening_title">FlowLite is listening…</string>
+    <string name="notif_listening_text">Tap check to insert or X to discard.</string>
+</resources>

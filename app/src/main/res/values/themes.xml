@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.FlowLite" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">@color/fl_primary</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/fl_accent</item>
+        <item name="android:windowBackground">@color/fl_bg</item>
+        <item name="android:colorBackground">@color/fl_bg</item>
+        <item name="colorSurface">@color/fl_surface</item>
+        <item name="colorOnSurface">@color/fl_text</item>
+        <item name="android:statusBarColor">@color/fl_bg</item>
+        <item name="android:navigationBarColor">@color/fl_surface</item>
+    </style>
+</resources>
